@@ -1,0 +1,54 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <AssemblyName>NowPlaying.NET</AssemblyName>
+    <RootNamespace>NowPlaying.NET</RootNamespace>
+    <Platforms>AnyCPU;x64</Platforms>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>Assets\NowPlaying.ico</ApplicationIcon>
+    <StartupObject>NowPlaying.NET.Program</StartupObject>
+    <OutputType Condition="'$(Configuration)' == 'Debug'">Exe</OutputType>
+    <OutputType Condition="'$(Configuration)' == 'Release'">WinExe</OutputType>
+    <SelfContained>false</SelfContained>
+    <PublishTrimmed>false</PublishTrimmed>
+    <PublishReadyToRun>false</PublishReadyToRun>
+    <PublishSingleFile>false</PublishSingleFile>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Keep the editable web source in the project, but never copy it as a
+         loose runtime directory. Every asset is embedded in NowPlaying.NET.dll. -->
+    <Content Remove="wwwroot\**\*" />
+
+    <EmbeddedResource Include="wwwroot\index.html" LogicalName="NowPlaying.NET.WebRoot/index.html" />
+    <EmbeddedResource Include="wwwroot\css\app.css" LogicalName="NowPlaying.NET.WebRoot/css/app.css" />
+    <EmbeddedResource Include="wwwroot\js\app.js" LogicalName="NowPlaying.NET.WebRoot/js/app.js" />
+    <EmbeddedResource Include="wwwroot\manifest.webmanifest" LogicalName="NowPlaying.NET.WebRoot/manifest.webmanifest" />
+    <EmbeddedResource Include="wwwroot\assets\app-icon.png" LogicalName="NowPlaying.NET.WebRoot/assets/app-icon.png" />
+    <EmbeddedResource Include="wwwroot\assets\apple-touch-icon.png" LogicalName="NowPlaying.NET.WebRoot/assets/apple-touch-icon.png" />
+    <EmbeddedResource Include="wwwroot\assets\favicon-16.png" LogicalName="NowPlaying.NET.WebRoot/assets/favicon-16.png" />
+    <EmbeddedResource Include="wwwroot\assets\favicon-32.png" LogicalName="NowPlaying.NET.WebRoot/assets/favicon-32.png" />
+    <EmbeddedResource Include="wwwroot\assets\favicon.ico" LogicalName="NowPlaying.NET.WebRoot/assets/favicon.ico" />
+    <EmbeddedResource Include="wwwroot\assets\icon-192.png" LogicalName="NowPlaying.NET.WebRoot/assets/icon-192.png" />
+    <EmbeddedResource Include="wwwroot\assets\icon-512.png" LogicalName="NowPlaying.NET.WebRoot/assets/icon-512.png" />
+    <EmbeddedResource Include="wwwroot\assets\placeholder.svg" LogicalName="NowPlaying.NET.WebRoot/assets/placeholder.svg" />
+
+    <EmbeddedResource Include="Assets\NowPlaying.ico" LogicalName="NowPlaying.NET.Assets.NowPlaying.ico" />
+  </ItemGroup>
+
+  <Target Name="RejectLooseWebRootAfterPublish" AfterTargets="Publish">
+    <Error Condition="Exists('$(PublishDir)wwwroot')" Text="Publish output must not contain a loose wwwroot directory; web assets are embedded in NowPlaying.NET.dll." />
+  </Target>
+</Project>

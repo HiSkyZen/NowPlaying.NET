@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="theme-color" content="#0b1830">
+  <title>NowPlaying.NET</title>
+  <link rel="icon" href="/assets/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/css/app.css?v=20260801-3">
+</head>
+<body>
+  <div id="ambientImageA" class="ambient-image ambient-image-a"></div>
+  <div id="ambientImageB" class="ambient-image ambient-image-b"></div>
+  <div id="ambientOverlay" class="ambient-overlay"></div>
+  <div id="ambientGlow" class="ambient-glow"></div>
+  <div class="ambient-vignette"></div>
+
+  <div id="connectionState" class="connection-state" role="status" aria-live="polite">연결 중</div>
+
+  <button id="fullscreenButton" class="fullscreen-button" type="button" aria-label="전체화면으로 전환" title="전체화면">
+    <svg id="enterFullscreenIcon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>
+    </svg>
+    <svg id="exitFullscreenIcon" class="hidden" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/>
+    </svg>
+  </button>
+
+  <main class="stage" role="main">
+    <section class="player" aria-label="현재 재생 중">
+      <div class="art-shell">
+        <img id="artwork" class="artwork" src="/assets/placeholder.svg" alt="앨범 아트">
+      </div>
+
+      <div class="metadata">
+        <div class="marquee-row title-row">
+          <div id="title" class="marquee-content title">NowPlaying</div>
+        </div>
+        <div class="marquee-row subtitle-row">
+          <div id="subtitle" class="marquee-content subtitle">NowPlaying.NET — C# Prototype</div>
+        </div>
+        <div id="source" class="source">NowPlaying.NET.Demo</div>
+      </div>
+
+      <div id="timeline" class="timeline" role="slider" aria-label="재생 위치" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div class="time-row">
+          <span id="elapsed">0:00</span>
+          <span id="remaining">-0:00</span>
+        </div>
+        <div id="progressTrack" class="progress-track">
+          <div id="progressFill" class="progress-fill"></div>
+        </div>
+      </div>
+
+      <div class="controls-row">
+        <div class="transport-controls">
+          <button id="previousButton" class="transport-button" type="button" aria-label="이전 곡">
+            <svg viewBox="0 0 36 36" aria-hidden="true"><path d="M9 9h3v18H9zM27 9v18L13 18z"/></svg>
+          </button>
+          <button id="playPauseButton" class="transport-button play-button" type="button" aria-label="재생 또는 일시정지">
+            <svg id="pauseIcon" viewBox="0 0 36 36" aria-hidden="true"><path d="M10.5 8h5v20h-5zM20.5 8h5v20h-5z"/></svg>
+            <svg id="playIcon" class="hidden" viewBox="0 0 36 36" aria-hidden="true"><path d="M11 7v22l18-11z"/></svg>
+          </button>
+          <button id="nextButton" class="transport-button" type="button" aria-label="다음 곡">
+            <svg viewBox="0 0 36 36" aria-hidden="true"><path d="M24 9h3v18h-3zM9 9v18l14-9z"/></svg>
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <canvas id="paletteCanvas" width="36" height="36" aria-hidden="true"></canvas>
+  <canvas id="ambientCanvas" width="128" height="128" aria-hidden="true"></canvas>
+  <script src="/js/app.js?v=20260801-3"></script>
+</body>
+</html>
