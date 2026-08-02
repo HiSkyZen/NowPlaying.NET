@@ -1,50 +1,95 @@
 using System.Threading.Channels;
+using NowPlaying.NET.Models;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
-using NowPlaying.NET.Models;
 
 namespace NowPlaying.NET.Services;
 
+/// <summary>
+/// Owns every GSMTC/WinRT object used by the application.
+///
+/// WinRT session access, session replacement, event subscription changes,
+/// transport commands and seeks are all serialized through one work queue.
+/// This prevents a request thread from using a session while the background
+/// refresh path is detaching or replacing that same native object.
+/// </summary>
 public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaController
 {
-    private const int MaxArtworkRetryAttempts = 6;
-    private static readonly TimeSpan InitialArtworkRetryDelay = TimeSpan.FromMilliseconds(500);
-    private static readonly TimeSpan MaximumArtworkRetryDelay = TimeSpan.FromSeconds(8);
-
     [Flags]
     private enum RefreshKind
     {
         None = 0,
-        Session = 1,
-        Media = 2,
-        Playback = 4,
-        Timeline = 8,
+        Session = 1 << 0,
+        Media = 1 << 1,
+        Playback = 1 << 2,
+        Timeline = 1 << 3,
         All = Session | Media | Playback | Timeline
     }
+
+    private abstract record WorkItem;
+
+    private sealed record RefreshWorkItem : WorkItem
+    {
+        public static RefreshWorkItem Instance { get; } = new();
+    }
+
+    private sealed record CommandWorkItem(
+        string Command,
+        CancellationToken CancellationToken,
+        TaskCompletionSource<bool> Completion) : WorkItem;
+
+    private sealed record SeekWorkItem(
+        long PositionMs,
+        CancellationToken CancellationToken,
+        TaskCompletionSource<bool> Completion) : WorkItem;
+
+    private sealed record ArtworkData(byte[]? Bytes, string? ContentType)
+    {
+        public static ArtworkData Empty { get; } = new(null, null);
+    }
+
+    private const int MaxArtworkBytes = 20 * 1024 * 1024;
+    private const int MaxArtworkRetryCount = 6;
+    private static readonly TimeSpan[] ArtworkRetryDelays =
+    {
+        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromSeconds(2),
+        TimeSpan.FromSeconds(4),
+        TimeSpan.FromSeconds(8),
+        TimeSpan.FromSeconds(8)
+    };
 
     private readonly MediaStateStore _store;
     private readonly ArtworkStore _artworkStore;
     private readonly ILogger<WindowsMediaSessionWorker> _logger;
     private readonly int _refreshIntervalMs;
-    private readonly Channel<bool> _refreshSignals = Channel.CreateBounded<bool>(
-        new BoundedChannelOptions(1)
+
+    private readonly Channel<WorkItem> _workItems = Channel.CreateBounded<WorkItem>(
+        new BoundedChannelOptions(64)
         {
-            FullMode = BoundedChannelFullMode.DropWrite,
+            FullMode = BoundedChannelFullMode.Wait,
             SingleReader = true,
-            SingleWriter = false
+            SingleWriter = false,
+            AllowSynchronousContinuations = false
         });
 
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
     private GlobalSystemMediaTransportControlsSession? _session;
+
     private int _pendingRefreshKinds;
-    private bool _mediaLoaded;
-    private bool _emptyPublished;
+    private int _refreshMarkerQueued;
+    private int _stopping;
+    private bool _publishedEmpty;
+
     private string _title = "제목 없음";
     private string _artist = string.Empty;
     private string _album = string.Empty;
     private string _artworkUrl = "/assets/placeholder.svg";
-    private int _artworkRetryAttempt;
-    private long _nextArtworkRetryUtcTicks;
+    private bool _mediaLoaded;
+
+    private int _artworkRetryCount;
+    private DateTimeOffset _nextArtworkRetryUtc;
 
     public WindowsMediaSessionWorker(
         MediaStateStore store,
@@ -63,8 +108,9 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var periodicCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        Task? periodicTask = null;
+        using var workerLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var workerToken = workerLifetime.Token;
+        Task? periodicRefreshTask = null;
 
         try
         {
@@ -72,20 +118,13 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
             _manager.CurrentSessionChanged += OnCurrentSessionChanged;
             _manager.SessionsChanged += OnSessionsChanged;
 
-            periodicTask = ProducePeriodicRefreshesAsync(periodicCancellation.Token);
-            RequestRefresh(RefreshKind.All);
+            periodicRefreshTask = RunPeriodicRefreshAsync(workerToken);
+            QueueRefresh(RefreshKind.All);
 
-            while (await _refreshSignals.Reader.WaitToReadAsync(stoppingToken))
+            await foreach (var item in _workItems.Reader.ReadAllAsync(workerToken))
             {
-                while (_refreshSignals.Reader.TryRead(out _))
-                {
-                }
-
-                var requested = (RefreshKind)Interlocked.Exchange(ref _pendingRefreshKinds, 0);
-                if (requested != RefreshKind.None)
-                {
-                    await RefreshAsync(requested, stoppingToken);
-                }
+                await ProcessWorkItemAsync(item, workerToken);
+                RequeuePendingRefreshIfNecessary();
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -93,43 +132,156 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
         }
         catch (Exception ex)
         {
+            // Keep the failure visible in logs without allowing a managed
+            // BackgroundService exception to tear down the whole tray process.
             _logger.LogError(ex, "Windows media session service failed.");
-            _store.PublishEmpty();
+            PublishEmptyOnce();
         }
         finally
         {
-            periodicCancellation.Cancel();
-            if (periodicTask is not null)
+            Interlocked.Exchange(ref _stopping, 1);
+            workerLifetime.Cancel();
+            _workItems.Writer.TryComplete();
+
+            if (periodicRefreshTask is not null)
             {
                 try
                 {
-                    await periodicTask;
+                    await periodicRefreshTask;
                 }
-                catch (OperationCanceledException) when (periodicCancellation.IsCancellationRequested)
+                catch (OperationCanceledException) when (workerToken.IsCancellationRequested)
                 {
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Periodic GSMTC refresh task stopped unexpectedly.");
                 }
             }
 
+            // Event removal and session replacement happen only on this worker
+            // path. No request thread is permitted to touch _session directly.
             DetachSession();
+
             if (_manager is not null)
             {
-                _manager.CurrentSessionChanged -= OnCurrentSessionChanged;
-                _manager.SessionsChanged -= OnSessionsChanged;
+                try
+                {
+                    _manager.CurrentSessionChanged -= OnCurrentSessionChanged;
+                    _manager.SessionsChanged -= OnSessionsChanged;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Could not detach GSMTC manager event handlers during shutdown.");
+                }
+
+                _manager = null;
             }
+
+            FailPendingRequests();
         }
     }
 
-    public async Task<bool> ExecuteAsync(string command, CancellationToken cancellationToken)
+    public Task<bool> ExecuteAsync(string command, CancellationToken cancellationToken)
     {
-        var session = _session;
-        if (session is null)
+        if (string.IsNullOrWhiteSpace(command) || cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromResult(false);
+        }
+
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var item = new CommandWorkItem(command, cancellationToken, completion);
+        return EnqueueRequestAsync(item, completion, cancellationToken);
+    }
+
+    public Task<bool> SeekAsync(long positionMs, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromResult(false);
+        }
+
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var item = new SeekWorkItem(positionMs, cancellationToken, completion);
+        return EnqueueRequestAsync(item, completion, cancellationToken);
+    }
+
+    private async Task<bool> EnqueueRequestAsync(
+        WorkItem item,
+        TaskCompletionSource<bool> completion,
+        CancellationToken cancellationToken)
+    {
+        if (!_workItems.Writer.TryWrite(item))
         {
             return false;
         }
 
+        using var registration = cancellationToken.Register(
+            static state => ((TaskCompletionSource<bool>)state!).TrySetCanceled(),
+            completion);
+
         try
         {
-            var result = command.ToLowerInvariant() switch
+            return await completion.Task;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private async Task RunPeriodicRefreshAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(_refreshIntervalMs));
+
+        while (await timer.WaitForNextTickAsync(stoppingToken))
+        {
+            // Session is included as a low-cost safety net in case a native
+            // CurrentSessionChanged callback is delayed or lost.
+            QueueRefresh(RefreshKind.Session | RefreshKind.Playback | RefreshKind.Timeline);
+        }
+    }
+
+    private async Task ProcessWorkItemAsync(WorkItem item, CancellationToken stoppingToken)
+    {
+        switch (item)
+        {
+            case RefreshWorkItem:
+                Interlocked.Exchange(ref _refreshMarkerQueued, 0);
+                var refreshKinds = (RefreshKind)Interlocked.Exchange(ref _pendingRefreshKinds, 0);
+                if (refreshKinds != RefreshKind.None)
+                {
+                    await RefreshAsync(refreshKinds, stoppingToken);
+                }
+                break;
+
+            case CommandWorkItem command:
+                await ProcessCommandAsync(command);
+                break;
+
+            case SeekWorkItem seek:
+                await ProcessSeekAsync(seek);
+                break;
+        }
+    }
+
+    private async Task ProcessCommandAsync(CommandWorkItem request)
+    {
+        if (request.CancellationToken.IsCancellationRequested)
+        {
+            request.Completion.TrySetResult(false);
+            return;
+        }
+
+        var session = _session;
+        if (session is null)
+        {
+            request.Completion.TrySetResult(false);
+            return;
+        }
+
+        try
+        {
+            var accepted = request.Command.Trim().ToLowerInvariant() switch
             {
                 "play" => await session.TryPlayAsync(),
                 "pause" => await session.TryPauseAsync(),
@@ -139,98 +291,108 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
                 _ => false
             };
 
-            RequestRefresh(RefreshKind.Playback | RefreshKind.Timeline);
-            return result;
+            request.Completion.TrySetResult(accepted);
+            if (accepted)
+            {
+                QueueRefresh(RefreshKind.Playback | RefreshKind.Timeline);
+            }
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Media command {Command} failed.", command);
-            return false;
+            _logger.LogWarning(ex, "Media command {Command} failed.", request.Command);
+            request.Completion.TrySetResult(false);
+            QueueRefresh(RefreshKind.Session | RefreshKind.Playback | RefreshKind.Timeline);
         }
     }
 
-    public async Task<bool> SeekAsync(long positionMs, CancellationToken cancellationToken)
+    private async Task ProcessSeekAsync(SeekWorkItem request)
     {
+        if (request.CancellationToken.IsCancellationRequested)
+        {
+            request.Completion.TrySetResult(false);
+            return;
+        }
+
         var session = _session;
         if (session is null)
         {
-            return false;
+            request.Completion.TrySetResult(false);
+            return;
         }
 
         try
         {
-            var ticks = checked(Math.Max(0, positionMs) * TimeSpan.TicksPerMillisecond);
-            var result = await session.TryChangePlaybackPositionAsync(ticks);
-            RequestRefresh(RefreshKind.Timeline);
-            return result;
+            var ticks = checked(Math.Max(0, request.PositionMs) * TimeSpan.TicksPerMillisecond);
+            var accepted = await session.TryChangePlaybackPositionAsync(ticks);
+            request.Completion.TrySetResult(accepted);
+
+            if (accepted)
+            {
+                QueueRefresh(RefreshKind.Playback | RefreshKind.Timeline);
+            }
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Seeking to {PositionMs} ms failed.", positionMs);
-            return false;
+            _logger.LogWarning(ex, "Seeking to {PositionMs} ms failed.", request.PositionMs);
+            request.Completion.TrySetResult(false);
+            QueueRefresh(RefreshKind.Session | RefreshKind.Playback | RefreshKind.Timeline);
         }
     }
 
-    private async Task ProducePeriodicRefreshesAsync(CancellationToken cancellationToken)
+    private async Task RefreshAsync(RefreshKind requestedKinds, CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(_refreshIntervalMs));
-        while (await timer.WaitForNextTickAsync(cancellationToken))
-        {
-            var kinds = RefreshKind.Playback | RefreshKind.Timeline;
-            if (IsArtworkRetryDue())
-            {
-                kinds |= RefreshKind.Media;
-            }
-
-            RequestRefresh(kinds);
-        }
-    }
-
-    private async Task RefreshAsync(RefreshKind requested, CancellationToken cancellationToken)
-    {
-        if (_manager is null)
+        if (_manager is null || stoppingToken.IsCancellationRequested)
         {
             return;
         }
 
         try
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            var kinds = requestedKinds;
 
-            var currentSession = _manager.GetCurrentSession();
-            if (!Equals(currentSession, _session))
+            if ((kinds & RefreshKind.Session) != 0)
             {
-                AttachSession(currentSession);
-                requested |= RefreshKind.All;
+                var currentSession = _manager.GetCurrentSession();
+                if (!Equals(currentSession, _session))
+                {
+                    AttachSession(currentSession);
+                    kinds |= RefreshKind.Media | RefreshKind.Playback | RefreshKind.Timeline;
+                }
             }
 
             var session = _session;
             if (session is null)
             {
-                if (!_emptyPublished)
-                {
-                    _artworkStore.Set(null, null);
-                    _store.PublishEmpty();
-                    _emptyPublished = true;
-                }
-
+                CancelArtworkRetry();
+                _mediaLoaded = false;
+                _artworkUrl = "/assets/placeholder.svg";
+                _artworkStore.Set(null, null);
+                PublishEmptyOnce();
                 return;
             }
 
-            _emptyPublished = false;
+            _publishedEmpty = false;
 
-            if (!_mediaLoaded || requested.HasFlag(RefreshKind.Media))
+            if (ArtworkRetryIsDue())
+            {
+                kinds |= RefreshKind.Media;
+            }
+
+            if (!_mediaLoaded || (kinds & RefreshKind.Media) != 0)
             {
                 await RefreshMediaPropertiesAsync(session);
             }
 
+            // Playback and timeline getters are inexpensive and make a single
+            // coherent snapshot. All calls are still serialized with commands.
             var playback = session.GetPlaybackInfo();
             var timeline = session.GetTimelineProperties();
             var controls = playback.Controls;
+
             var duration = Math.Max(0, (long)(timeline.EndTime - timeline.StartTime).TotalMilliseconds);
             var effectivePosition = timeline.Position - timeline.StartTime;
-            var status = playback.PlaybackStatus.ToString().ToLowerInvariant();
-            var isPlaying = playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            var isPlaying = playback.PlaybackStatus ==
+                            GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
 
             if (isPlaying && timeline.LastUpdatedTime != default)
             {
@@ -238,6 +400,7 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
             }
 
             var position = Math.Max(0, (long)effectivePosition.TotalMilliseconds);
+            var status = playback.PlaybackStatus.ToString().ToLowerInvariant();
 
             _store.Publish(revision => new MediaState(
                 Revision: revision,
@@ -257,68 +420,70 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
                 CanSeek: controls.IsPlaybackPositionEnabled,
                 ArtworkUrl: _artworkUrl));
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Could not refresh the current media session.");
+            // WinRT wrappers may become invalid while their source app exits.
+            // Do not reuse the suspect session after an interop failure.
+            _logger.LogDebug(ex, "Could not refresh the current media session; session will be reacquired on the next periodic refresh.");
+            DetachSession();
         }
     }
 
-    private async Task RefreshMediaPropertiesAsync(GlobalSystemMediaTransportControlsSession session)
+    private async Task RefreshMediaPropertiesAsync(
+        GlobalSystemMediaTransportControlsSession session)
     {
         var media = await session.TryGetMediaPropertiesAsync();
 
         var nextTitle = string.IsNullOrWhiteSpace(media.Title) ? "제목 없음" : media.Title;
         var nextArtist = media.Artist ?? string.Empty;
         var nextAlbum = media.AlbumTitle ?? string.Empty;
-        var mediaIdentityChanged = !string.Equals(_title, nextTitle, StringComparison.Ordinal)
-                                   || !string.Equals(_artist, nextArtist, StringComparison.Ordinal)
-                                   || !string.Equals(_album, nextAlbum, StringComparison.Ordinal);
+        var identityChanged = !string.Equals(_title, nextTitle, StringComparison.Ordinal)
+                              || !string.Equals(_artist, nextArtist, StringComparison.Ordinal)
+                              || !string.Equals(_album, nextAlbum, StringComparison.Ordinal);
 
-        if (mediaIdentityChanged)
+        if (identityChanged)
         {
             CancelArtworkRetry();
+            _artworkUrl = "/assets/placeholder.svg";
+            _artworkStore.Set(null, null);
         }
 
         _title = nextTitle;
         _artist = nextArtist;
         _album = nextAlbum;
+        _mediaLoaded = true;
 
         try
         {
             var artwork = await ReadArtworkAsync(media.Thumbnail);
-            var artworkTag = _artworkStore.Set(artwork.Bytes, artwork.ContentType);
-            if (artwork.Bytes is not null && artworkTag != "empty")
+            if (artwork.Bytes is not null)
             {
+                var artworkTag = _artworkStore.Set(artwork.Bytes, artwork.ContentType);
                 _artworkUrl = $"/api/artwork?v={artworkTag}";
                 CancelArtworkRetry();
             }
             else
             {
-                _artworkUrl = "/assets/placeholder.svg";
+                if (identityChanged)
+                {
+                    _artworkUrl = "/assets/placeholder.svg";
+                }
+
                 ScheduleArtworkRetry();
             }
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Could not read artwork for the current media item.");
-            _artworkStore.Set(null, null);
-            _artworkUrl = "/assets/placeholder.svg";
+            _logger.LogDebug(ex, "Album artwork is not ready yet; a bounded retry was scheduled.");
             ScheduleArtworkRetry();
         }
-
-        _mediaLoaded = true;
     }
 
     private void AttachSession(GlobalSystemMediaTransportControlsSession? session)
     {
         DetachSession();
         _session = session;
-        ResetMediaCache();
-        _emptyPublished = false;
+        ResetCachedMedia();
 
         if (_session is null)
         {
@@ -332,88 +497,161 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
 
     private void DetachSession()
     {
-        if (_session is null)
+        var session = _session;
+        _session = null;
+
+        if (session is null)
         {
             return;
         }
 
-        _session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
-        _session.PlaybackInfoChanged -= OnPlaybackInfoChanged;
-        _session.TimelinePropertiesChanged -= OnTimelinePropertiesChanged;
-        _session = null;
+        try
+        {
+            session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+            session.PlaybackInfoChanged -= OnPlaybackInfoChanged;
+            session.TimelinePropertiesChanged -= OnTimelinePropertiesChanged;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not detach one or more GSMTC session event handlers.");
+        }
     }
 
-    private void ResetMediaCache()
+    private void ResetCachedMedia()
     {
-        _mediaLoaded = false;
         _title = "제목 없음";
         _artist = string.Empty;
         _album = string.Empty;
+        _mediaLoaded = false;
         _artworkUrl = "/assets/placeholder.svg";
         CancelArtworkRetry();
     }
 
-    private bool IsArtworkRetryDue()
+    private void PublishEmptyOnce()
     {
-        var retryAtTicks = Volatile.Read(ref _nextArtworkRetryUtcTicks);
-        return retryAtTicks > 0 && DateTimeOffset.UtcNow.UtcDateTime.Ticks >= retryAtTicks;
-    }
-
-    private void ScheduleArtworkRetry()
-    {
-        if (_artworkRetryAttempt >= MaxArtworkRetryAttempts)
+        if (_publishedEmpty)
         {
-            Volatile.Write(ref _nextArtworkRetryUtcTicks, 0);
             return;
         }
 
-        var exponent = _artworkRetryAttempt++;
-        var delayMilliseconds = Math.Min(
-            MaximumArtworkRetryDelay.TotalMilliseconds,
-            InitialArtworkRetryDelay.TotalMilliseconds * Math.Pow(2, exponent));
-        var retryAt = DateTimeOffset.UtcNow.AddMilliseconds(delayMilliseconds);
-        Volatile.Write(ref _nextArtworkRetryUtcTicks, retryAt.UtcDateTime.Ticks);
-
-        _logger.LogDebug(
-            "Artwork is not available yet. Retry {Attempt}/{MaximumAttempts} scheduled in {DelayMs} ms.",
-            _artworkRetryAttempt,
-            MaxArtworkRetryAttempts,
-            (int)delayMilliseconds);
-    }
-
-    private void CancelArtworkRetry()
-    {
-        _artworkRetryAttempt = 0;
-        Volatile.Write(ref _nextArtworkRetryUtcTicks, 0);
+        _publishedEmpty = true;
+        _store.PublishEmpty();
     }
 
     private void OnCurrentSessionChanged(
         GlobalSystemMediaTransportControlsSessionManager sender,
-        CurrentSessionChangedEventArgs args) => RequestRefresh(RefreshKind.All);
+        CurrentSessionChangedEventArgs args)
+    {
+        QueueRefresh(RefreshKind.All);
+    }
 
     private void OnSessionsChanged(
         GlobalSystemMediaTransportControlsSessionManager sender,
-        SessionsChangedEventArgs args) => RequestRefresh(RefreshKind.All);
+        SessionsChangedEventArgs args)
+    {
+        QueueRefresh(RefreshKind.All);
+    }
 
     private void OnMediaPropertiesChanged(
         GlobalSystemMediaTransportControlsSession sender,
-        MediaPropertiesChangedEventArgs args) => RequestRefresh(RefreshKind.Media | RefreshKind.Playback | RefreshKind.Timeline);
+        MediaPropertiesChangedEventArgs args)
+    {
+        QueueRefresh(RefreshKind.Media | RefreshKind.Playback | RefreshKind.Timeline);
+    }
 
     private void OnPlaybackInfoChanged(
         GlobalSystemMediaTransportControlsSession sender,
-        PlaybackInfoChangedEventArgs args) => RequestRefresh(RefreshKind.Playback | RefreshKind.Timeline);
+        PlaybackInfoChangedEventArgs args)
+    {
+        QueueRefresh(RefreshKind.Playback | RefreshKind.Timeline);
+    }
 
     private void OnTimelinePropertiesChanged(
         GlobalSystemMediaTransportControlsSession sender,
-        TimelinePropertiesChangedEventArgs args) => RequestRefresh(RefreshKind.Timeline);
-
-    private void RequestRefresh(RefreshKind kinds)
+        TimelinePropertiesChangedEventArgs args)
     {
-        Interlocked.Or(ref _pendingRefreshKinds, (int)kinds);
-        _refreshSignals.Writer.TryWrite(true);
+        QueueRefresh(RefreshKind.Timeline);
     }
 
-    private static async Task<ArtworkData> ReadArtworkAsync(IRandomAccessStreamReference? reference)
+    private void QueueRefresh(RefreshKind kinds)
+    {
+        if (kinds == RefreshKind.None || Volatile.Read(ref _stopping) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Or(ref _pendingRefreshKinds, (int)kinds);
+
+        if (Interlocked.CompareExchange(ref _refreshMarkerQueued, 1, 0) != 0)
+        {
+            return;
+        }
+
+        if (!_workItems.Writer.TryWrite(RefreshWorkItem.Instance))
+        {
+            Interlocked.Exchange(ref _refreshMarkerQueued, 0);
+        }
+    }
+
+    private void RequeuePendingRefreshIfNecessary()
+    {
+        if (Volatile.Read(ref _pendingRefreshKinds) == 0
+            || Volatile.Read(ref _refreshMarkerQueued) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _refreshMarkerQueued, 1, 0) == 0
+            && !_workItems.Writer.TryWrite(RefreshWorkItem.Instance))
+        {
+            Interlocked.Exchange(ref _refreshMarkerQueued, 0);
+        }
+    }
+
+    private bool ArtworkRetryIsDue()
+    {
+        return _artworkRetryCount > 0
+               && _artworkRetryCount <= MaxArtworkRetryCount
+               && DateTimeOffset.UtcNow >= _nextArtworkRetryUtc;
+    }
+
+    private void ScheduleArtworkRetry()
+    {
+        if (_artworkRetryCount >= MaxArtworkRetryCount)
+        {
+            CancelArtworkRetry();
+            return;
+        }
+
+        var delay = ArtworkRetryDelays[_artworkRetryCount];
+        _artworkRetryCount++;
+        _nextArtworkRetryUtc = DateTimeOffset.UtcNow + delay;
+    }
+
+    private void CancelArtworkRetry()
+    {
+        _artworkRetryCount = 0;
+        _nextArtworkRetryUtc = default;
+    }
+
+    private void FailPendingRequests()
+    {
+        while (_workItems.Reader.TryRead(out var item))
+        {
+            switch (item)
+            {
+                case CommandWorkItem command:
+                    command.Completion.TrySetResult(false);
+                    break;
+                case SeekWorkItem seek:
+                    seek.Completion.TrySetResult(false);
+                    break;
+            }
+        }
+    }
+
+    private static async Task<ArtworkData> ReadArtworkAsync(
+        IRandomAccessStreamReference? reference)
     {
         if (reference is null)
         {
@@ -421,28 +659,23 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
         }
 
         using var stream = await reference.OpenReadAsync();
-        if (stream.Size == 0 || stream.Size > 20 * 1024 * 1024)
+        if (stream.Size == 0 || stream.Size > MaxArtworkBytes)
         {
             return ArtworkData.Empty;
         }
 
-        var requestedLength = checked((int)stream.Size);
+        var requestedLength = checked((uint)stream.Size);
         using var reader = new DataReader(stream.GetInputStreamAt(0));
-        await reader.LoadAsync((uint)requestedLength);
+        var loadedLength = await reader.LoadAsync(requestedLength);
+        var actualLength = Math.Min(loadedLength, reader.UnconsumedBufferLength);
 
-        var actualLength = checked((int)reader.UnconsumedBufferLength);
-        if (actualLength <= 0 || actualLength > 20 * 1024 * 1024)
+        if (actualLength == 0 || actualLength > MaxArtworkBytes)
         {
             return ArtworkData.Empty;
         }
 
-        var bytes = GC.AllocateUninitializedArray<byte>(actualLength);
+        var bytes = GC.AllocateUninitializedArray<byte>(checked((int)actualLength));
         reader.ReadBytes(bytes);
         return new ArtworkData(bytes, stream.ContentType);
-    }
-
-    private sealed record ArtworkData(byte[]? Bytes, string? ContentType)
-    {
-        public static ArtworkData Empty { get; } = new(null, null);
     }
 }

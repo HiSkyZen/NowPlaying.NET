@@ -8,65 +8,63 @@ namespace NowPlaying.NET.Services;
 
 public sealed class WebSocketHub
 {
+    private const int MaxClients = 8;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly ConcurrentDictionary<Guid, ClientConnection> _clients = new();
-    private readonly SemaphoreSlim _clientSlots;
     private readonly ILogger<WebSocketHub> _logger;
+    private int _activeClientCount;
 
-    public WebSocketHub(IConfiguration configuration, ILogger<WebSocketHub> logger)
+    public WebSocketHub(ILogger<WebSocketHub> logger)
     {
         _logger = logger;
-        var maximumClients = Math.Clamp(
-            configuration.GetValue("NowPlaying:MaxWebSocketClients", 8),
-            1,
-            32);
-        _clientSlots = new SemaphoreSlim(maximumClients, maximumClients);
     }
 
-    public async Task AcceptAsync(WebSocket socket, MediaState initialState, CancellationToken cancellationToken)
+    public async Task AcceptAsync(
+        WebSocket socket,
+        MediaState initialState,
+        CancellationToken cancellationToken)
     {
-        if (!await _clientSlots.WaitAsync(0, cancellationToken))
+        var id = Guid.NewGuid();
+        var client = new ClientConnection(socket);
+        var activeCount = Interlocked.Increment(ref _activeClientCount);
+        if (activeCount > MaxClients)
         {
-            try
-            {
-                await socket.CloseAsync(
-                    WebSocketCloseStatus.EndpointUnavailable,
-                    "Too many clients",
-                    CancellationToken.None);
-            }
-            catch (WebSocketException)
-            {
-            }
-            finally
-            {
-                socket.Dispose();
-            }
-
+            Interlocked.Decrement(ref _activeClientCount);
+            await SafeCloseAsync(
+                client,
+                WebSocketCloseStatus.PolicyViolation,
+                "Too many clients.");
+            client.Dispose();
             return;
         }
 
-        var id = Guid.NewGuid();
-        var connection = new ClientConnection(socket);
-        _clients[id] = connection;
-        var buffer = ArrayPool<byte>.Shared.Rent(256);
+        _clients[id] = client;
+        var receiveBuffer = ArrayPool<byte>.Shared.Rent(256);
 
         try
         {
-            var initialPayload = JsonSerializer.SerializeToUtf8Bytes(initialState, JsonOptions);
-            await SendAsync(connection, initialPayload, cancellationToken);
+            await SendPayloadAsync(
+                client,
+                JsonSerializer.SerializeToUtf8Bytes(initialState, JsonOptions),
+                cancellationToken);
 
             while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
             {
-                var result = await socket.ReceiveAsync(buffer, cancellationToken);
+                var result = await socket.ReceiveAsync(
+                    new ArraySegment<byte>(receiveBuffer),
+                    cancellationToken);
+
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
                     break;
                 }
 
-                await socket.CloseAsync(
+                // This socket is server-to-client only. Reject unexpected
+                // client payloads instead of accumulating or parsing them.
+                await SafeCloseAsync(
+                    client,
                     WebSocketCloseStatus.PolicyViolation,
-                    "Client messages are not supported",
-                    CancellationToken.None);
+                    "Client messages are not supported.");
                 break;
             }
         }
@@ -77,24 +75,22 @@ public sealed class WebSocketHub
         {
             _logger.LogDebug(ex, "WebSocket client disconnected.");
         }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            // A single browser connection must never terminate the broadcast
+            // worker or the process.
+            _logger.LogWarning(ex, "Unexpected WebSocket client failure was isolated.");
+        }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<byte>.Shared.Return(receiveBuffer);
             _clients.TryRemove(id, out _);
-
-            if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-            {
-                try
-                {
-                    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closed", CancellationToken.None);
-                }
-                catch (WebSocketException)
-                {
-                }
-            }
-
-            socket.Dispose();
-            _clientSlots.Release();
+            Interlocked.Decrement(ref _activeClientCount);
+            await SafeCloseAsync(client, WebSocketCloseStatus.NormalClosure, "Closed");
+            client.Dispose();
         }
     }
 
@@ -104,49 +100,101 @@ public sealed class WebSocketHub
 
         foreach (var pair in _clients)
         {
-            var connection = pair.Value;
-            if (connection.Socket.State != WebSocketState.Open)
+            var client = pair.Value;
+            if (client.Socket.State != WebSocketState.Open)
             {
-                _clients.TryRemove(pair.Key, out _);
+                if (_clients.TryRemove(pair.Key, out var removed))
+                {
+                    removed.Dispose();
+                }
                 continue;
             }
 
             try
             {
-                await SendAsync(connection, payload, cancellationToken);
+                await SendPayloadAsync(client, payload, cancellationToken);
             }
-            catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or ObjectDisposedException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                _clients.TryRemove(pair.Key, out _);
+                throw;
+            }
+            catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or InvalidOperationException)
+            {
+                _logger.LogDebug(ex, "WebSocket broadcast client was removed.");
+                if (_clients.TryRemove(pair.Key, out var removed))
+                {
+                    removed.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Unexpected WebSocket broadcast failure was isolated.");
+                if (_clients.TryRemove(pair.Key, out var removed))
+                {
+                    removed.Dispose();
+                }
             }
         }
     }
 
-    private static async Task SendAsync(
-        ClientConnection connection,
-        ReadOnlyMemory<byte> payload,
+    private static async Task SendPayloadAsync(
+        ClientConnection client,
+        byte[] payload,
         CancellationToken cancellationToken)
     {
-        await connection.SendGate.WaitAsync(cancellationToken);
+        await client.SendGate.WaitAsync(cancellationToken);
         try
         {
-            if (connection.Socket.State == WebSocketState.Open)
+            if (client.Socket.State != WebSocketState.Open)
             {
-                await connection.Socket.SendAsync(
-                    payload,
-                    WebSocketMessageType.Text,
-                    true,
-                    cancellationToken);
+                return;
             }
+
+            await client.Socket.SendAsync(
+                new ArraySegment<byte>(payload),
+                WebSocketMessageType.Text,
+                endOfMessage: true,
+                cancellationToken);
         }
         finally
         {
-            connection.SendGate.Release();
+            client.SendGate.Release();
         }
     }
 
-    private sealed class ClientConnection
+    private static async Task SafeCloseAsync(
+        ClientConnection client,
+        WebSocketCloseStatus status,
+        string description)
     {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try
+        {
+            await client.SendGate.WaitAsync(timeout.Token);
+            try
+            {
+                if (client.Socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                {
+                    await client.Socket.CloseAsync(status, description, timeout.Token);
+                }
+            }
+            finally
+            {
+                client.SendGate.Release();
+            }
+        }
+        catch (Exception ex) when (ex is WebSocketException
+                                      or ObjectDisposedException
+                                      or InvalidOperationException
+                                      or OperationCanceledException)
+        {
+        }
+    }
+
+    private sealed class ClientConnection : IDisposable
+    {
+        private int _disposed;
+
         public ClientConnection(WebSocket socket)
         {
             Socket = socket;
@@ -154,5 +202,18 @@ public sealed class WebSocketHub
 
         public WebSocket Socket { get; }
         public SemaphoreSlim SendGate { get; } = new(1, 1);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            Socket.Dispose();
+            // Do not dispose SendGate here. A stale concurrent-dictionary
+            // enumerator may still be unwinding a send and must be able to
+            // release the gate safely. It becomes collectible with this client.
+        }
     }
 }
