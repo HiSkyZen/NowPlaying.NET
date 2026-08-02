@@ -14,6 +14,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _startupItem;
     private readonly Icon _icon;
     private readonly Control _dispatcher;
+    private readonly Font _openItemFont;
     private bool _exiting;
     private bool _resourcesDisposed;
 
@@ -27,38 +28,42 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _listenUrl = listenUrl;
         _browserUrl = BuildBrowserUrl(listenUrl);
         _icon = AppIcon.Load();
+
+        // Force a real HWND to be created on the STA thread. RequestExit can
+        // then reliably marshal host-stop callbacks to the WinForms UI loop.
         _dispatcher = new Control();
-        _dispatcher.CreateControl();
+        _ = _dispatcher.Handle;
 
 #if DEBUG
         _debugLogBuffer = debugLogBuffer;
 #endif
 
         _menu = new ContextMenuStrip();
+        _openItemFont = new Font(SystemFonts.MenuFont, FontStyle.Bold);
 
-        var openItem = new ToolStripMenuItem("플레이어 열기", null, (_, _) => OpenPlayer())
+        var openItem = new ToolStripMenuItem("플레이어 열기", null, OnOpenPlayer)
         {
-            Font = new Font(SystemFonts.MenuFont, FontStyle.Bold)
+            Font = _openItemFont
         };
         _menu.Items.Add(openItem);
         _menu.Items.Add(new ToolStripSeparator());
 
 #if DEBUG
-        _menu.Items.Add(new ToolStripMenuItem("로그", null, (_, _) => ShowLogs()));
+        _menu.Items.Add(new ToolStripMenuItem("로그", null, OnShowLogs));
 #endif
 
-        _menu.Items.Add(new ToolStripMenuItem("정보", null, (_, _) => ShowAbout()));
+        _menu.Items.Add(new ToolStripMenuItem("정보", null, OnShowAbout));
 
         _startupItem = new ToolStripMenuItem("시작 시 실행")
         {
             CheckOnClick = false
         };
-        _startupItem.Click += (_, _) => ToggleStartup();
+        _startupItem.Click += OnToggleStartup;
         RefreshStartupState();
         _menu.Items.Add(_startupItem);
 
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add(new ToolStripMenuItem("종료", null, (_, _) => RequestExit()));
+        _menu.Items.Add(new ToolStripMenuItem("종료", null, OnExit));
 
         _notifyIcon = new NotifyIcon
         {
@@ -67,19 +72,27 @@ internal sealed class TrayApplicationContext : ApplicationContext
             ContextMenuStrip = _menu,
             Visible = true
         };
-        _notifyIcon.DoubleClick += (_, _) => OpenPlayer();
+        _notifyIcon.DoubleClick += OnNotifyIconDoubleClick;
     }
 
     public void RequestExit()
     {
-        if (_dispatcher.IsDisposed)
+        if (_resourcesDisposed || _dispatcher.IsDisposed)
         {
             return;
         }
 
         if (_dispatcher.InvokeRequired)
         {
-            _dispatcher.BeginInvoke((Action)RequestExit);
+            try
+            {
+                _dispatcher.BeginInvoke((Action)RequestExit);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                // The UI message loop is already being torn down.
+            }
+
             return;
         }
 
@@ -101,15 +114,33 @@ internal sealed class TrayApplicationContext : ApplicationContext
         if (!_resourcesDisposed)
         {
             _resourcesDisposed = true;
+
+            _notifyIcon.DoubleClick -= OnNotifyIconDoubleClick;
             _notifyIcon.Visible = false;
+            _notifyIcon.ContextMenuStrip = null;
+            _notifyIcon.Icon = null;
             _notifyIcon.Dispose();
+
+            _startupItem.Click -= OnToggleStartup;
             _menu.Dispose();
             _dispatcher.Dispose();
+            _openItemFont.Dispose();
             _icon.Dispose();
         }
 
         base.ExitThreadCore();
     }
+
+    private void OnOpenPlayer(object? sender, EventArgs e) => OpenPlayer();
+
+#if DEBUG
+    private void OnShowLogs(object? sender, EventArgs e) => ShowLogs();
+#endif
+
+    private void OnShowAbout(object? sender, EventArgs e) => ShowAbout();
+    private void OnToggleStartup(object? sender, EventArgs e) => ToggleStartup();
+    private void OnExit(object? sender, EventArgs e) => RequestExit();
+    private void OnNotifyIconDoubleClick(object? sender, EventArgs e) => OpenPlayer();
 
     private void OpenPlayer()
     {

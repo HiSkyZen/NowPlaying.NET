@@ -7,12 +7,15 @@ internal sealed class DebugLogWindow : Form
 {
     private readonly DebugLogBuffer _buffer;
     private readonly TextBox _logTextBox;
+    private readonly Icon _ownedIcon;
     private bool _allowClose;
+    private bool _disposing;
 
     public DebugLogWindow(DebugLogBuffer buffer, Icon icon)
     {
         _buffer = buffer;
-        Icon = icon;
+        _ownedIcon = (Icon)icon.Clone();
+        Icon = _ownedIcon;
         Text = "NowPlaying.NET 로그";
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(720, 420);
@@ -90,9 +93,12 @@ internal sealed class DebugLogWindow : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && !_disposing)
         {
+            _disposing = true;
             _buffer.Changed -= OnBufferChanged;
+            Icon = null;
+            _ownedIcon.Dispose();
         }
 
         base.Dispose(disposing);
@@ -100,17 +106,24 @@ internal sealed class DebugLogWindow : Form
 
     private void OnBufferChanged(object? sender, EventArgs e)
     {
-        if (IsDisposed || !IsHandleCreated)
+        if (_disposing || IsDisposed || !IsHandleCreated)
         {
             return;
         }
 
-        BeginInvoke((Action)RefreshContents);
+        try
+        {
+            BeginInvoke((Action)RefreshContents);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            // A buffer update raced with window teardown.
+        }
     }
 
     private void RefreshContents()
     {
-        if (IsDisposed)
+        if (_disposing || IsDisposed)
         {
             return;
         }
