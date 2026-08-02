@@ -1,147 +1,239 @@
-# NowPlaying.NET
+<div align="center">
+  <img src="src/wwwroot/assets/app-icon.png" alt="NowPlaying.NET logo" width="128" height="128">
+  <h1>NowPlaying.NET</h1>
+  <p><strong>An App*eMusic-inspired, web-based Now Playing display for Windows.</strong></p>
+  <p>
+    Read the active Windows media session through GSMTC and display it on any browser on your local network.
+  </p>
 
-Windows의 GSMTC(Global System Media Transport Controls) 현재 세션을 읽어 브라우저에서 전체 화면 플레이어로 표시하는 .NET 8 트레이 애플리케이션입니다.
+  <p>
+    <a href="https://github.com/HiSkyZen/NowPlaying.NET/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/HiSkyZen/NowPlaying.NET?display_name=tag&sort=semver"></a>
+    <img alt=".NET 8" src="https://img.shields.io/badge/.NET-8.0-512BD4">
+    <img alt="Windows" src="https://img.shields.io/badge/platform-Windows-0078D4">
+    <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/github/license/HiSkyZen/NowPlaying.NET"></a>
+  </p>
 
-## 주요 기능
+  <p><strong>English</strong> · <a href="README.ko.md">한국어</a></p>
+</div>
 
-- 현재 곡 제목, 아티스트, 앨범, 재생 상태, 타임라인 및 앨범 아트 표시
-- WebSocket 실시간 상태 전송과 REST 폴링 보완
-- 재생/일시정지, 이전/다음 곡 및 재생 위치 이동
-- 로컬 단조 시계 기반의 안정적인 재생 바
-- 긴 제목과 `아티스트 — 앨범`에 동기화된 Bouncing Marquee
-- 전체화면 버튼과 3초 유휴 자동 숨김
-- `Microsoft.ZuneMusic`을 `미디어 플레이어`로 표시
-- Windows 트레이 아이콘 및 시작 시 실행 설정
-- 디버그 빌드 전용 실시간 로그 창
-- 제공된 NowPlaying 아이콘을 실행 파일, 트레이 및 웹 파비콘에 공통 적용
-- 웹 UI 전체를 `NowPlaying.NET.dll`에 임베딩하여 배포본에 물리적 `wwwroot`를 생성하지 않음
+![NowPlaying.NET player interface](docs/screenshot.png)
 
-## 요구 사항
+> [!TIP]
+> **Using an iOS 9 device?** Use the separate [NowPlaying.iOS](https://github.com/HiSkyZen/NowPlaying.iOS) native client. It connects directly to NowPlaying.NET and provides a native player experience on legacy hardware such as the iPad 3, without depending on the iOS 9 Safari engine.
 
-- Windows 10 1809 이상 또는 Windows 11
-- .NET 8 SDK 8.0 이상 — 개발 및 빌드
-- framework-dependent 배포본 실행 시 .NET 8 ASP.NET Core Runtime
-- Visual Studio 2022 17.8 이상 사용 시 `ASP.NET 및 웹 개발` 워크로드
+## Overview
 
-## 개발 실행
+NowPlaying.NET is a lightweight Windows tray application built with .NET 8 and ASP.NET Core. It reads the current system media session through Windows **Global System Media Transport Controls (GSMTC)**, then exposes an embedded web player and a small REST/WebSocket API through Kestrel.
 
-### 데모 모드
+Run it on the Windows PC that is playing media, then open the player from the same PC or another device on the same LAN. Modern devices can use the embedded web player directly, while iOS 9 devices can connect through the separate native [NowPlaying.iOS](https://github.com/HiSkyZen/NowPlaying.iOS) client.
 
-```powershell
-.\scripts\run-demo.ps1
-```
+## Features
 
-### 실제 Windows 미디어 세션
+- Displays title, artist, album, source application, playback state, timeline, and album artwork
+- Play/pause, previous, and next controls
+- WebSocket state updates with REST polling as a fallback
+- Stable progress tracking based on a local monotonic clock
+- Album-art-derived blurred background and full-screen player layout
+- Bouncing marquee for long titles and artist/album text
+- Full-screen control that hides after three seconds of inactivity
+- Normalizes player name to the user-friendly name
+- Windows notification-area application with open, startup, information, log, and exit commands
+- Debug-only live log window
+- Web UI, icons, and other static assets embedded in `NowPlaying.NET.dll`
+- Native iOS 9 client support through the separate [NowPlaying.iOS](https://github.com/HiSkyZen/NowPlaying.iOS) repository
 
-```powershell
-.\scripts\run-live.ps1
-```
+## Requirements
 
-실행하면 콘솔 서버가 아니라 트레이 애플리케이션으로 동작합니다. 트레이 아이콘을 두 번 클릭하거나 우클릭 메뉴에서 `플레이어 열기`를 선택합니다.
+### Host PC
 
-기본 주소:
+- Windows 10 version 1809 or later, or Windows 11
+- x64 Windows installation
+- One of the following release packages:
+
+| Package | Runtime requirement | Notes |
+|---|---|---|
+| `win-x64` | **.NET 8 ASP.NET Core Runtime required** | Default package with the smaller download size |
+| `win-x64-self-contained` | None | Runtime-integrated package; runs without a separate .NET installation |
+
+### Development
+
+- .NET 8 SDK or later within the .NET 8 servicing line
+- PowerShell
+- Visual Studio 2022 17.8 or later with the **ASP.NET and web development** workload, when using Visual Studio
+
+## Install and run
+
+1. Download the appropriate package from [Releases](https://github.com/HiSkyZen/NowPlaying.NET/releases/latest).
+2. Extract the archive.
+3. Run `NowPlaying.NET.exe`.
+4. Double-click the tray icon, or right-click it and select **Open Player**.
+
+The default local address is:
 
 ```text
 http://localhost:9864/
 ```
 
-동일 내부망의 다른 기기에서는 PC의 내부 IP를 사용합니다.
+To open the player from another device on the same LAN, use the host PC's private IP address:
 
 ```text
-http://192.168.11.x:9864/
+http://192.168.x.x:9864/
 ```
 
-Windows Defender 방화벽에서 TCP 9864 인바운드를 **개인 네트워크에 한해** 허용해야 할 수 있습니다. 이 서버를 인터넷에 직접 포트포워딩하는 구성은 권장하지 않습니다.
+Windows Defender Firewall may require an inbound TCP rule for port `9864`. Limit the rule to **Private networks** and, where practical, to the required local subnet.
 
-## 트레이 메뉴
+> [!WARNING]
+> NowPlaying.NET does not require authentication for its local control API. Do not expose port `9864` directly to the Internet or forward it from a public router.
 
-- `플레이어 열기`: 기본 브라우저에서 로컬 플레이어 열기
-- `로그`: 디버그 빌드에서만 표시되는 실시간 로그 창
-- `정보`: 버전과 서버 주소 표시
-- `시작 시 실행`: 현재 사용자 계정의 시작 프로그램 등록/해제
-- `종료`: 웹 서버와 트레이 애플리케이션 정상 종료
+## Native client for iOS 9
 
-## 릴리스 빌드
+[NowPlaying.iOS](https://github.com/HiSkyZen/NowPlaying.iOS) is a separate Objective-C/UIKit client for legacy iOS 9 hardware, with the iPad 3 as its primary target. It consumes the `/api/v1` endpoints provided by NowPlaying.NET and renders the player as a native application instead of relying on the aging iOS 9 Safari engine.
 
-### 권장: framework-dependent
+Typical setup:
+
+1. Run NowPlaying.NET on the Windows host PC.
+2. Confirm that `http://PC-IP:9864/api/v1/health` is reachable from the iOS device.
+3. Build and install NowPlaying.iOS from its own repository.
+4. Set the NowPlaying.NET server address in the app, for example `http://192.168.x.x:9864`.
+
+NowPlaying.iOS is maintained and distributed independently. It is not included in the NowPlaying.NET release archives. Build instructions, supported toolchains, and device-specific details are documented in the [NowPlaying.iOS repository](https://github.com/HiSkyZen/NowPlaying.iOS).
+
+## Development
+
+Clone the repository:
+
+```powershell
+git clone https://github.com/HiSkyZen/NowPlaying.NET.git
+cd NowPlaying.NET
+```
+
+Run with simulated media data:
+
+```powershell
+.\scripts\run-demo.ps1
+```
+
+Run against the active Windows media session:
+
+```powershell
+.\scripts\run-live.ps1
+```
+
+Debug builds run with a console and expose the live log window. Release builds use the Windows GUI subsystem and operate as a tray application without a console window.
+
+## Publishing
+
+### Default framework-dependent package
 
 ```powershell
 .\scripts\publish-win-x64.ps1
 ```
 
-결과:
+Output:
 
 ```text
 publish\win-x64
 ```
 
-이 방식은 .NET 런타임 전체를 앱 폴더에 복제하지 않아 배포 크기를 크게 줄입니다. 대상 PC에는 .NET 8 ASP.NET Core Runtime을 한 번 설치해야 합니다.
-
-### 선택: self-contained
+### Self-contained package
 
 ```powershell
 .\scripts\publish-win-x64-self-contained.ps1
 ```
 
-대상 PC에 런타임 설치가 필요 없지만 .NET 및 ASP.NET Core 런타임을 포함하므로 배포 크기가 크게 증가합니다.
+The self-contained package includes the .NET and ASP.NET Core runtimes and is therefore substantially larger.
 
-`Microsoft.Windows.SDK.NET.dll`과 `WinRT.Runtime.dll`은 GSMTC의 Windows Runtime API를 호출하기 위해 필요한 구성요소입니다. 일반적인 framework-dependent 배포에서도 이 두 파일은 유지해야 합니다.
+`Microsoft.Windows.SDK.NET.dll` and `WinRT.Runtime.dll` are required for the Windows Runtime GSMTC integration and must remain in the published output, including framework-dependent builds.
 
-Release 구성은 다음을 적용합니다.
+Release publishing uses the following configuration:
 
-- `wwwroot`의 HTML/CSS/JS/아이콘을 `NowPlaying.NET.dll`의 manifest resource로 임베딩
-- publish 결과에 물리적인 `wwwroot` 디렉터리가 생성되면 배포 스크립트가 실패 처리
-- GUI 서브시스템(`WinExe`)으로 실행하여 콘솔 창 제거
-- PDB 및 디버그 심볼 제외
-- ReadyToRun 비활성화
-- self-contained 기본 비활성화
-- 트리밍 비활성화: ASP.NET Core 및 WinRT 메타데이터 호환성 보존
+- `wwwroot` HTML, CSS, JavaScript, icons, and manifest are embedded as assembly resources
+- A physical `wwwroot` directory in the publish output is treated as a build failure
+- `WinExe` output with no console window
+- PDB and debug symbols disabled
+- ReadyToRun disabled
+- Trimming disabled to preserve ASP.NET Core and WinRT metadata compatibility
+- Self-contained publishing disabled by default
 
-## 주요 API
+## Tray menu
 
-기존 API 경로와 응답 모델은 유지됩니다.
+| Command | Function |
+|---|---|
+| **Open Player** | Opens the local player in the default browser |
+| **Log** | Opens the live log window in Debug builds |
+| **About** | Displays the version and server addresses |
+| **Run at startup** | Registers or removes the application for the current Windows user |
+| **Exit** | Stops the web server and exits the tray application cleanly |
 
-- `GET /api/state`
-- `GET /api/artwork`
-- `POST /api/control/play|pause|toggle|previous|next`
-- `POST /api/seek` with `{ "positionMs": 90000 }`
-- `GET /api/v1`
-- `GET /api/v1/health`
-- `GET /api/v1/state`
-- `GET /api/v1/artwork`
-- `POST /api/v1/control/{command}`
-- `POST /api/v1/seek`
-- `WS /ws`
+## API
 
-## 프로젝트 구조
+The existing API paths and response models are retained for browser and native-client compatibility.
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/state` | Current player state |
+| `GET` | `/api/artwork` | Current album artwork |
+| `POST` | `/api/control/play` | Start playback |
+| `POST` | `/api/control/pause` | Pause playback |
+| `POST` | `/api/control/toggle` | Toggle play/pause |
+| `POST` | `/api/control/previous` | Previous item |
+| `POST` | `/api/control/next` | Next item |
+| `GET` | `/api/v1` | API v1 information |
+| `GET` | `/api/v1/health` | Health check |
+| `GET` | `/api/v1/state` | API v1 player state |
+| `GET` | `/api/v1/artwork` | API v1 album artwork |
+| `POST` | `/api/v1/control/{command}` | API v1 playback command |
+| `WS` | `/ws` | Real-time state stream |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[Windows media application] --> B[GSMTC]
+    B --> C[NowPlaying.NET]
+    C --> D[REST API]
+    C --> E[WebSocket]
+    C --> F[Embedded web UI]
+    D --> G[Web browser]
+    E --> G
+    F --> G
+    D --> H[NowPlaying.iOS native client]
+```
+
+Media metadata and artwork are re-read only when the media properties or active session change. The one-second refresh loop updates playback status and timeline data without repeatedly allocating the same large artwork buffer.
+
+## Project structure
 
 ```text
 src/
-  Program.cs                       웹 서버 및 트레이 호스트 진입점
-  Tray/                            트레이 UI, 자동 시작, 디버그 로그
-  Services/                        GSMTC, 상태 저장 및 WebSocket 브로드캐스트
-  Models/                          API 모델
-  wwwroot/                         편집용 웹 소스(빌드 시 DLL 리소스로 임베딩)
-  Web/EmbeddedWebRootFileProvider.cs  임베디드 웹 리소스 제공자
-  Assets/NowPlaying.ico            실행 파일 및 트레이 아이콘
-scripts/                           실행 및 배포 스크립트
+  Program.cs                          Web server and tray-host entry point
+  Assets/NowPlaying.ico               Executable and tray icon
+  Models/                              API models
+  Services/                            GSMTC, state storage, and WebSocket broadcast
+  Tray/                                Tray UI, startup registration, and debug log
+  Web/EmbeddedWebRootFileProvider.cs  Embedded web-resource provider
+  wwwroot/                             Editable web source embedded at build time
+scripts/                               Development and publishing scripts
+docs/                                  README images
 ```
 
-## 보안 및 자원 관리
+## Security model
 
-API 경로와 정상 응답 형식은 유지하면서 다음 방어가 적용됩니다.
+NowPlaying.NET is intended for a trusted local network. Its defensive measures include:
 
-- 웹 UI는 실행 시 `NowPlaying.NET.dll`의 읽기 전용 manifest resource에서만 제공
-- 배포 폴더에는 수정·교체 가능한 물리적 `wwwroot`가 존재하지 않음
-- 임베디드 제공자는 HTML, CSS, JavaScript, Web Manifest, PNG, ICO 및 내장 SVG만 MIME 매핑
-- CSP, `nosniff`, frame 차단, referrer 및 권한 제한 헤더
-- `/api`와 `/ws`에 대한 명백한 cross-site 브라우저 요청 및 불일치 `Origin` 차단
-- `Origin`이 없는 기존 네이티브 HTTP 클라이언트는 그대로 허용
-- 읽기·제어·WebSocket 연결에 각각 여유 있는 IP별 요청 제한 적용
-- 알 수 없는 `/api/*` 및 `/ws/*` 경로는 SPA 대신 404 반환
-- WebSocket 최대 동시 연결 수 제한 및 클라이언트 발신 메시지 거부
-- 외부 앨범아트는 시그니처가 확인된 JPEG, PNG, GIF, BMP, WebP만 제공
+- Read-only web assets served from assembly manifest resources
+- No replaceable physical `wwwroot` directory in release output
+- Explicit MIME mapping for supported embedded assets
+- CSP, `nosniff`, frame, referrer, and permissions-policy headers
+- Rejection of mismatched browser `Origin` requests for `/api` and `/ws`
+- Compatibility with native clients that do not send an `Origin` header
+- Separate per-IP rate limits for reads, control requests, and WebSocket connections
+- A cap on concurrent WebSocket connections and rejection of client-sent WebSocket messages
+- Signature validation for JPEG, PNG, GIF, BMP, and WebP artwork responses
+- `404` responses for unknown `/api/*` and `/ws/*` paths instead of SPA fallback
 
-미디어 메타데이터와 앨범아트는 `MediaPropertiesChanged` 또는 세션 변경 시에만 다시 읽습니다. 1초 주기 갱신에서는 재생 상태와 타임라인만 확인하므로 동일한 대형 앨범아트 배열이 반복적으로 Large Object Heap에 할당되는 문제를 줄입니다. 데스크톱 트레이 애플리케이션의 메모리 우선 특성에 맞춰 Workstation GC와 동시 GC를 사용합니다.
+These controls do not replace authentication or network isolation. Keep the service on a trusted LAN.
 
-이 방어는 기존 네이티브 클라이언트 호환성을 위해 무인증 API 자체를 제거하지 않습니다. 따라서 신뢰할 수 없는 네트워크나 인터넷에 직접 노출하지 말고, Windows 방화벽에서 개인 네트워크와 필요한 서브넷만 허용하는 구성이 권장됩니다.
+## License
+
+NowPlaying.NET is distributed under the [MIT License](LICENSE).
