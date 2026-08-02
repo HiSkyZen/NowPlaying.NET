@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Text;
-using System.Text.Json;
 
 namespace NowPlaying.NET.Services;
 
@@ -26,7 +25,7 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
     private readonly object _processGate = new();
 
     private Process? _process;
-    private StreamWriter? _input;
+    private Stream? _input;
     private long _nextRequestId;
 
     public IsolatedWindowsMediaSessionWorker(
@@ -109,7 +108,7 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
 
         return SendRequestAsync(
             new MediaWorkerMessage(
-                Type: MediaWorkerProtocol.Control,
+                Type: MediaWorkerMessageType.Control,
                 Command: command.Trim()),
             cancellationToken);
     }
@@ -118,7 +117,7 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
     {
         return SendRequestAsync(
             new MediaWorkerMessage(
-                Type: MediaWorkerProtocol.Seek,
+                Type: MediaWorkerMessageType.Seek,
                 PositionMs: positionMs),
             cancellationToken);
     }
@@ -145,13 +144,15 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                var line = await process.StandardOutput.ReadLineAsync(stoppingToken);
-                if (line is null)
+                var message = await MediaWorkerProtocol.ReadMessageAsync(
+                    process.StandardOutput.BaseStream,
+                    stoppingToken);
+                if (message is null)
                 {
                     break;
                 }
 
-                HandleWorkerMessage(line, process.Id);
+                HandleWorkerMessage(message, process.Id);
             }
 
             if (!process.HasExited)
@@ -194,11 +195,10 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
 
         try
         {
-            var json = JsonSerializer.Serialize(request, MediaWorkerProtocol.JsonOptions);
             await _inputGate.WaitAsync(cancellationToken);
             try
             {
-                StreamWriter? input;
+                Stream? input;
                 lock (_processGate)
                 {
                     input = _input;
@@ -209,8 +209,7 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
                     return false;
                 }
 
-                await input.WriteLineAsync(json.AsMemory(), cancellationToken);
-                await input.FlushAsync(cancellationToken);
+                await MediaWorkerProtocol.WriteMessageAsync(input, request, cancellationToken);
             }
             catch (IOException ex)
             {
@@ -248,42 +247,24 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
         }
     }
 
-    private void HandleWorkerMessage(string line, int processId)
+    private void HandleWorkerMessage(MediaWorkerMessage message, int processId)
     {
-        MediaWorkerMessage? message;
-        try
-        {
-            message = JsonSerializer.Deserialize<MediaWorkerMessage>(
-                line,
-                MediaWorkerProtocol.JsonOptions);
-        }
-        catch (JsonException ex)
-        {
-            _logger.LogWarning(ex, "Ignored invalid output from media worker PID {ProcessId}.", processId);
-            return;
-        }
-
-        if (message is null)
-        {
-            return;
-        }
-
         switch (message.Type)
         {
-            case MediaWorkerProtocol.Ready:
+            case MediaWorkerMessageType.Ready:
                 _logger.LogDebug("Windows media worker PID {ProcessId} is ready.", processId);
                 break;
 
-            case MediaWorkerProtocol.Artwork:
+            case MediaWorkerMessageType.Artwork:
                 ApplyArtwork(message);
                 break;
 
-            case MediaWorkerProtocol.State when message.State is not null:
+            case MediaWorkerMessageType.State when message.State is not null:
                 var state = message.State;
                 _store.Publish(revision => state with { Revision = revision });
                 break;
 
-            case MediaWorkerProtocol.Response:
+            case MediaWorkerMessageType.Response:
                 if (_pendingRequests.TryRemove(message.RequestId, out var completion))
                 {
                     completion.TrySetResult(message.Accepted);
@@ -294,22 +275,7 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
 
     private void ApplyArtwork(MediaWorkerMessage message)
     {
-        if (string.IsNullOrEmpty(message.ArtworkBase64))
-        {
-            _artworkStore.Set(null, null);
-            return;
-        }
-
-        try
-        {
-            var bytes = Convert.FromBase64String(message.ArtworkBase64);
-            _artworkStore.Set(bytes, message.ContentType);
-        }
-        catch (FormatException ex)
-        {
-            _logger.LogWarning(ex, "Ignored malformed artwork from the Windows media worker.");
-            _artworkStore.Set(null, null);
-        }
+        _artworkStore.Set(message.ArtworkBytes, message.ContentType);
     }
 
     private void SetCurrentProcess(Process process)
@@ -317,7 +283,7 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
         lock (_processGate)
         {
             _process = process;
-            _input = process.StandardInput;
+            _input = process.StandardInput.BaseStream;
         }
     }
 
@@ -399,8 +365,6 @@ public sealed class IsolatedWindowsMediaSessionWorker : BackgroundService, IMedi
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            StandardInputEncoding = Encoding.UTF8,
-            StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden

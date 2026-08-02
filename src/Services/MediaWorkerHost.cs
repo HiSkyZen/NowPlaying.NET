@@ -1,11 +1,10 @@
-using System.Text.Json;
 using Microsoft.Extensions.Logging.Console;
 
 namespace NowPlaying.NET.Services;
 
 /// <summary>
 /// Runs the in-process GSMTC implementation only in the isolated collector
-/// process. Standard output is reserved for newline-delimited protocol data;
+/// process. Standard output is reserved for length-prefixed binary frames;
 /// all diagnostic logging is redirected to standard error.
 /// </summary>
 internal static class MediaWorkerHost
@@ -75,6 +74,8 @@ internal sealed class MediaWorkerProtocolService : BackgroundService
     private readonly IHostApplicationLifetime _lifetime;
     private readonly ILogger<MediaWorkerProtocolService> _logger;
     private readonly SemaphoreSlim _outputGate = new(1, 1);
+    private readonly Stream _input = Console.OpenStandardInput();
+    private readonly Stream _output = Console.OpenStandardOutput();
 
     public MediaWorkerProtocolService(
         MediaStateStore store,
@@ -93,7 +94,7 @@ internal sealed class MediaWorkerProtocolService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await WriteMessageAsync(
-            new MediaWorkerMessage(MediaWorkerProtocol.Ready),
+            new MediaWorkerMessage(MediaWorkerMessageType.Ready),
             stoppingToken);
 
         var publishTask = PublishUpdatesAsync(stoppingToken);
@@ -135,17 +136,15 @@ internal sealed class MediaWorkerProtocolService : BackgroundService
         {
             await WriteMessageAsync(
                 new MediaWorkerMessage(
-                    Type: MediaWorkerProtocol.Artwork,
+                    Type: MediaWorkerMessageType.Artwork,
                     ContentType: artwork.Bytes is null ? null : artwork.ContentType,
-                    ArtworkBase64: artwork.Bytes is null
-                        ? null
-                        : Convert.ToBase64String(artwork.Bytes)),
+                    ArtworkBytes: artwork.Bytes),
                 stoppingToken);
             lastArtworkTag = artwork.ETag;
         }
 
         await WriteMessageAsync(
-            new MediaWorkerMessage(MediaWorkerProtocol.State, State: state),
+            new MediaWorkerMessage(MediaWorkerMessageType.State, State: state),
             stoppingToken);
 
         return lastArtworkTag;
@@ -155,43 +154,47 @@ internal sealed class MediaWorkerProtocolService : BackgroundService
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            var line = await Console.In.ReadLineAsync(stoppingToken);
-            if (line is null)
+            MediaWorkerMessage? request;
+            try
+            {
+                request = await MediaWorkerProtocol.ReadMessageAsync(_input, stoppingToken);
+            }
+            catch (InvalidDataException ex)
+            {
+                _logger.LogWarning(ex, "The media worker command pipe contains an invalid frame.");
+                _lifetime.StopApplication();
+                return;
+            }
+            catch (EndOfStreamException ex)
+            {
+                _logger.LogWarning(ex, "The media worker command pipe ended in a partial frame.");
+                _lifetime.StopApplication();
+                return;
+            }
+
+            if (request is null)
             {
                 _lifetime.StopApplication();
                 return;
             }
 
-            MediaWorkerMessage? request;
-            try
-            {
-                request = JsonSerializer.Deserialize<MediaWorkerMessage>(
-                    line,
-                    MediaWorkerProtocol.JsonOptions);
-            }
-            catch (JsonException ex)
-            {
-                _logger.LogWarning(ex, "Ignored an invalid media worker request.");
-                continue;
-            }
-
-            if (request is null || request.RequestId <= 0)
+            if (request.RequestId <= 0)
             {
                 continue;
             }
 
             var accepted = request.Type switch
             {
-                MediaWorkerProtocol.Control when request.Command is not null =>
+                MediaWorkerMessageType.Control when request.Command is not null =>
                     await _controller.ExecuteAsync(request.Command, stoppingToken),
-                MediaWorkerProtocol.Seek when request.PositionMs is not null =>
+                MediaWorkerMessageType.Seek when request.PositionMs is not null =>
                     await _controller.SeekAsync(request.PositionMs.Value, stoppingToken),
                 _ => false
             };
 
             await WriteMessageAsync(
                 new MediaWorkerMessage(
-                    MediaWorkerProtocol.Response,
+                    MediaWorkerMessageType.Response,
                     RequestId: request.RequestId,
                     Accepted: accepted),
                 stoppingToken);
@@ -202,12 +205,10 @@ internal sealed class MediaWorkerProtocolService : BackgroundService
         MediaWorkerMessage message,
         CancellationToken cancellationToken)
     {
-        var json = JsonSerializer.Serialize(message, MediaWorkerProtocol.JsonOptions);
         await _outputGate.WaitAsync(cancellationToken);
         try
         {
-            await Console.Out.WriteLineAsync(json.AsMemory(), cancellationToken);
-            await Console.Out.FlushAsync(cancellationToken);
+            await MediaWorkerProtocol.WriteMessageAsync(_output, message, cancellationToken);
         }
         finally
         {
@@ -217,6 +218,8 @@ internal sealed class MediaWorkerProtocolService : BackgroundService
 
     public override void Dispose()
     {
+        _input.Dispose();
+        _output.Dispose();
         _outputGate.Dispose();
         base.Dispose();
     }
