@@ -20,6 +20,11 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (MediaWorkerHost.IsWorkerProcess(args))
+        {
+            return MediaWorkerHost.RunAsync(args).GetAwaiter().GetResult();
+        }
+
         Application.SetHighDpiMode(HighDpiMode.SystemAware);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -100,9 +105,15 @@ internal static class Program
         }
         else
         {
-            builder.Services.AddSingleton<WindowsMediaSessionWorker>();
-            builder.Services.AddSingleton<IMediaController>(sp => sp.GetRequiredService<WindowsMediaSessionWorker>());
-            builder.Services.AddHostedService(sp => sp.GetRequiredService<WindowsMediaSessionWorker>());
+            // Windows.Media.MediaControl.dll can terminate its caller with an
+            // uncatchable native access violation. Keep every GSMTC/WinRT
+            // object in a supervised child process so the tray and HTTP server
+            // remain available while only the media collector is restarted.
+            builder.Services.AddSingleton<IsolatedWindowsMediaSessionWorker>();
+            builder.Services.AddSingleton<IMediaController>(
+                sp => sp.GetRequiredService<IsolatedWindowsMediaSessionWorker>());
+            builder.Services.AddHostedService(
+                sp => sp.GetRequiredService<IsolatedWindowsMediaSessionWorker>());
         }
 
         var app = builder.Build();

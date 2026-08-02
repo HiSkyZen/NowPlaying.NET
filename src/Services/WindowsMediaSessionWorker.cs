@@ -88,6 +88,20 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
     private string _artworkUrl = "/assets/placeholder.svg";
     private bool _mediaLoaded;
 
+    private bool _playbackLoaded;
+    private string _playbackStatus = "closed";
+    private bool _isPlaying;
+    private bool _canPlay;
+    private bool _canPause;
+    private bool _canPrevious;
+    private bool _canNext;
+    private bool _canSeek;
+
+    private bool _timelineLoaded;
+    private long _positionAtSampleMs;
+    private long _durationMs;
+    private DateTimeOffset _positionSampledUtc;
+
     private int _artworkRetryCount;
     private DateTimeOffset _nextArtworkRetryUtc;
 
@@ -383,24 +397,17 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
                 await RefreshMediaPropertiesAsync(session);
             }
 
-            // Playback and timeline getters are inexpensive and make a single
-            // coherent snapshot. All calls are still serialized with commands.
-            var playback = session.GetPlaybackInfo();
-            var timeline = session.GetTimelineProperties();
-            var controls = playback.Controls;
-
-            var duration = Math.Max(0, (long)(timeline.EndTime - timeline.StartTime).TotalMilliseconds);
-            var effectivePosition = timeline.Position - timeline.StartTime;
-            var isPlaying = playback.PlaybackStatus ==
-                            GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-
-            if (isPlaying && timeline.LastUpdatedTime != default)
+            if (!_playbackLoaded || (kinds & RefreshKind.Playback) != 0)
             {
-                effectivePosition += DateTimeOffset.UtcNow - timeline.LastUpdatedTime;
+                RefreshPlaybackInfo(session);
             }
 
-            var position = Math.Max(0, (long)effectivePosition.TotalMilliseconds);
-            var status = playback.PlaybackStatus.ToString().ToLowerInvariant();
+            if (!_timelineLoaded || (kinds & RefreshKind.Timeline) != 0)
+            {
+                RefreshTimelineProperties(session);
+            }
+
+            var position = GetEstimatedPositionMs(DateTimeOffset.UtcNow);
 
             _store.Publish(revision => new MediaState(
                 Revision: revision,
@@ -409,15 +416,15 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
                 Title: _title,
                 Artist: _artist,
                 Album: _album,
-                PlaybackStatus: status,
-                IsPlaying: isPlaying,
-                PositionMs: Math.Min(position, duration > 0 ? duration : position),
-                DurationMs: duration,
-                CanPlay: controls.IsPlayEnabled,
-                CanPause: controls.IsPauseEnabled,
-                CanPrevious: controls.IsPreviousEnabled,
-                CanNext: controls.IsNextEnabled,
-                CanSeek: controls.IsPlaybackPositionEnabled,
+                PlaybackStatus: _playbackStatus,
+                IsPlaying: _isPlaying,
+                PositionMs: position,
+                DurationMs: _durationMs,
+                CanPlay: _canPlay,
+                CanPause: _canPause,
+                CanPrevious: _canPrevious,
+                CanNext: _canNext,
+                CanSeek: _canSeek,
                 ArtworkUrl: _artworkUrl));
         }
         catch (Exception ex)
@@ -479,6 +486,79 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
         }
     }
 
+    private void RefreshPlaybackInfo(GlobalSystemMediaTransportControlsSession session)
+    {
+        var sampledAt = DateTimeOffset.UtcNow;
+        AdvanceCachedPosition(sampledAt);
+
+        var playback = session.GetPlaybackInfo();
+        var controls = playback.Controls;
+        _playbackStatus = playback.PlaybackStatus.ToString().ToLowerInvariant();
+        _isPlaying = playback.PlaybackStatus ==
+                     GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+        _canPlay = controls.IsPlayEnabled;
+        _canPause = controls.IsPauseEnabled;
+        _canPrevious = controls.IsPreviousEnabled;
+        _canNext = controls.IsNextEnabled;
+        _canSeek = controls.IsPlaybackPositionEnabled;
+        _playbackLoaded = true;
+        _positionSampledUtc = sampledAt;
+    }
+
+    private void RefreshTimelineProperties(GlobalSystemMediaTransportControlsSession session)
+    {
+        var timeline = session.GetTimelineProperties();
+        var sampledAt = DateTimeOffset.UtcNow;
+        var duration = Math.Max(
+            0,
+            (long)(timeline.EndTime - timeline.StartTime).TotalMilliseconds);
+        var effectivePosition = timeline.Position - timeline.StartTime;
+
+        if (_isPlaying && timeline.LastUpdatedTime != default)
+        {
+            effectivePosition += sampledAt - timeline.LastUpdatedTime;
+        }
+
+        var position = Math.Max(0, (long)effectivePosition.TotalMilliseconds);
+        _durationMs = duration;
+        _positionAtSampleMs = ClampPosition(position, duration);
+        _positionSampledUtc = sampledAt;
+        _timelineLoaded = true;
+    }
+
+    private void AdvanceCachedPosition(DateTimeOffset sampledAt)
+    {
+        if (!_timelineLoaded || !_isPlaying || _positionSampledUtc == default)
+        {
+            return;
+        }
+
+        var elapsedMs = Math.Max(0, (long)(sampledAt - _positionSampledUtc).TotalMilliseconds);
+        _positionAtSampleMs = ClampPosition(_positionAtSampleMs + elapsedMs, _durationMs);
+    }
+
+    private long GetEstimatedPositionMs(DateTimeOffset sampledAt)
+    {
+        if (!_timelineLoaded)
+        {
+            return 0;
+        }
+
+        var position = _positionAtSampleMs;
+        if (_isPlaying && _positionSampledUtc != default)
+        {
+            position += Math.Max(0, (long)(sampledAt - _positionSampledUtc).TotalMilliseconds);
+        }
+
+        return ClampPosition(position, _durationMs);
+    }
+
+    private static long ClampPosition(long positionMs, long durationMs)
+    {
+        var position = Math.Max(0, positionMs);
+        return durationMs > 0 ? Math.Min(position, durationMs) : position;
+    }
+
     private void AttachSession(GlobalSystemMediaTransportControlsSession? session)
     {
         DetachSession();
@@ -524,6 +604,18 @@ public sealed class WindowsMediaSessionWorker : BackgroundService, IMediaControl
         _album = string.Empty;
         _mediaLoaded = false;
         _artworkUrl = "/assets/placeholder.svg";
+        _playbackLoaded = false;
+        _playbackStatus = "closed";
+        _isPlaying = false;
+        _canPlay = false;
+        _canPause = false;
+        _canPrevious = false;
+        _canNext = false;
+        _canSeek = false;
+        _timelineLoaded = false;
+        _positionAtSampleMs = 0;
+        _durationMs = 0;
+        _positionSampledUtc = default;
         CancelArtworkRetry();
     }
 
