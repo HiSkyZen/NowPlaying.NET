@@ -20,7 +20,7 @@
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
     <Title>NowPlaying.NET</Title>
-    <Version>$(VersionPrefix)1.1.0</Version>
+    <Version>$(VersionPrefix)1.1.2</Version>
     <Authors>HiSkyZen</Authors>
   </PropertyGroup>
 
